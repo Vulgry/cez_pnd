@@ -23,6 +23,17 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .api import CezPndClient
+from .pnd_statistics import (
+    PND_TZ,
+    async_get_last_statistic,
+    async_push_statistics,
+    build_daily_cost_statistics,
+    build_daily_register_statistics,
+    build_hourly_statistics,
+    consumption_statistic_id,
+    cost_statistic_id,
+    tariff_statistic_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -76,6 +87,9 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._month_cache: dict[str, float] = {}
         self._last_yesterday_refresh: dt.datetime | None = None
         self._last_monthly_refresh: dt.datetime | None = None
+        # Detailed data is imported on the first update after start-up, then
+        # together with the "yesterday" refresh (every 6 hours).
+        self._detail_imported_once = False
 
         super().__init__(
             hass,
@@ -83,6 +97,156 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             name="ČEZ PND",
             update_interval=timedelta(minutes=15),
         )
+
+    @property
+    def statistics_backfill_days(self) -> int:
+        configured = int(self.entry.options.get("statistics_backfill_days", 30))
+        return max(1, min(configured, 730))
+
+    def _option_float(self, key: str) -> float:
+        try:
+            return max(float(self.entry.options.get(key) or 0.0), 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
+    def price_vt(self) -> float:
+        return self._option_float("price_vt")
+
+    @property
+    def price_nt(self) -> float:
+        return self._option_float("price_nt")
+
+    @property
+    def fixed_per_day(self) -> float:
+        """Daily share of the fixed monthly fee."""
+        return self._option_float("fixed_monthly_fee") * 12 / 365
+
+    @property
+    def cost_enabled(self) -> bool:
+        return self.price_vt > 0 or self.price_nt > 0
+
+    @property
+    def electrometer_id(self) -> str:
+        return str(self.entry.data["electrometer_id"])
+
+    async def _async_plan_detail_import(self) -> dict[str, Any]:
+        """Work out which detailed data (profile, registers) is still missing.
+
+        Returns naive local (Europe/Prague) windows for the PND requests and the
+        last imported rows of each statistic.
+        """
+        now_local = dt.datetime.now(PND_TZ).replace(tzinfo=None)
+        default_from = (now_local - timedelta(days=self.statistics_backfill_days)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+
+        consumption = await async_get_last_statistic(
+            self.hass, consumption_statistic_id(self.electrometer_id)
+        )
+        vt = await async_get_last_statistic(
+            self.hass, tariff_statistic_id(self.electrometer_id, "vt")
+        )
+        nt = await async_get_last_statistic(
+            self.hass, tariff_statistic_id(self.electrometer_id, "nt")
+        )
+        cost = (
+            await async_get_last_statistic(
+                self.hass, cost_statistic_id(self.electrometer_id)
+            )
+            if self.cost_enabled
+            else None
+        )
+
+        if consumption[0] is not None:
+            profile_from = (
+                consumption[0].astimezone(PND_TZ).replace(tzinfo=None) + timedelta(hours=1)
+            )
+        else:
+            profile_from = default_from
+        profile_to = now_local.replace(minute=0, second=0, microsecond=0)
+
+        register_stats = [vt, nt] + ([cost] if cost is not None else [])
+        last_register_starts = [last[0] for last in register_stats if last[0] is not None]
+        if len(last_register_starts) == len(register_stats):
+            # Start at the last imported day: its reading is the baseline of the next one.
+            registers_from = (
+                min(last_register_starts).astimezone(PND_TZ).replace(tzinfo=None)
+            )
+        else:
+            # One extra day: the first reading only sets the baseline, so the
+            # first day of the backfill gets its real VT/NT consumption.
+            registers_from = default_from - timedelta(days=1)
+        registers_to = now_local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+
+        return {
+            "profile_from": profile_from,
+            "profile_to": profile_to,
+            "registers_from": registers_from,
+            "registers_to": registers_to,
+            "last_consumption": consumption,
+            "last_vt": vt,
+            "last_nt": nt,
+            "last_cost": cost,
+        }
+
+    async def _async_import_detail(
+        self,
+        plan: dict[str, Any],
+        fetched: dict[str, Any],
+        current_data: dict[str, Any],
+    ) -> None:
+        """Push freshly downloaded detail data to the recorder."""
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        meter = self.electrometer_id
+
+        profile = fetched.get("profile") or []
+        last_start, last_sum, _ = plan["last_consumption"]
+        hourly = build_hourly_statistics(profile, last_start, last_sum, now_utc)
+        async_push_statistics(
+            self.hass,
+            consumption_statistic_id(meter),
+            f"ČEZ PND consumption {meter}",
+            hourly,
+        )
+
+        readings = fetched.get("registers") or []
+        for tariff, label in (("vt", "VT"), ("nt", "NT")):
+            last_start, last_sum, last_state = plan[f"last_{tariff}"]
+            rows = build_daily_register_statistics(
+                readings, tariff, last_start, last_sum, last_state
+            )
+            async_push_statistics(
+                self.hass,
+                tariff_statistic_id(meter, tariff),
+                f"ČEZ PND consumption {label} {meter}",
+                rows,
+            )
+
+        if plan.get("last_cost") is not None:
+            last_start, last_sum, _ = plan["last_cost"]
+            cost_rows = build_daily_cost_statistics(
+                readings,
+                last_start,
+                last_sum,
+                self.price_vt,
+                self.price_nt,
+                self.fixed_per_day,
+            )
+            async_push_statistics(
+                self.hass,
+                cost_statistic_id(meter),
+                f"ČEZ PND cost {meter}",
+                cost_rows,
+                unit=self.hass.config.currency,
+            )
+
+        if readings:
+            day, reading = max(readings, key=lambda item: item[0])
+            current_data["registers"] = {"date": day.isoformat(), **reading}
+
+        if hourly:
+            current_data["detail_last_hour"] = hourly[-1]["start"].isoformat()
 
     @property
     def history_months(self) -> int:
@@ -185,11 +349,36 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         refresh_monthly = self._should_refresh_monthly(today, now_utc)
         refresh_day = True
 
+        detail_plan: dict[str, Any] | None = None
+        if refresh_yesterday or not self._detail_imported_once:
+            try:
+                detail_plan = await self._async_plan_detail_import()
+            except Exception as err:  # never break the basic sensors
+                _LOGGER.warning("ČEZ PND: cannot read existing statistics: %s", err)
+
         def _fetch() -> dict[str, Any]:
             result: dict[str, Any] = {}
             runtime_month_cache: dict[str, float] = {}
 
             with closing(self.client.create_logged_session()) as session:
+
+                if detail_plan is not None:
+                    try:
+                        if detail_plan["profile_from"] < detail_plan["profile_to"]:
+                            result["profile"] = self.client.get_consumption_profile(
+                                session,
+                                detail_plan["profile_from"],
+                                detail_plan["profile_to"],
+                            )
+                        if detail_plan["registers_from"] < detail_plan["registers_to"]:
+                            result["registers"] = self.client.get_daily_registers(
+                                session,
+                                detail_plan["registers_from"],
+                                detail_plan["registers_to"],
+                            )
+                    except Exception as err:  # keep the totals working
+                        _LOGGER.warning("ČEZ PND: detailed data download failed: %s", err)
+                        result["detail_failed"] = True
 
                 if refresh_day:
                     result["day"] = round(
@@ -309,6 +498,13 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             current_data["yesterday"] = fetched["yesterday"]
             self._last_yesterday_refresh = now_utc
 
+        if detail_plan is not None and not fetched.get("detail_failed"):
+            try:
+                await self._async_import_detail(detail_plan, fetched, current_data)
+                self._detail_imported_once = True
+            except Exception as err:
+                _LOGGER.warning("ČEZ PND: statistics import failed: %s", err)
+
         if refresh_monthly:
             for key, value in fetched.get("month_cache_updates", {}).items():
                 self._month_cache[key] = round(float(value), 3)
@@ -374,6 +570,9 @@ async def async_setup_entry(
         CezPndThisYearSensor(coordinator),
         CezPndLastYearSensor(coordinator),
         CezPndHistorySensor(coordinator),
+        CezPndRegisterSensor(coordinator, "total", "Stav elektroměru", "cez_pnd_stav_elektromeru"),
+        CezPndRegisterSensor(coordinator, "vt", "Stav elektroměru VT", "cez_pnd_stav_elektromeru_vt"),
+        CezPndRegisterSensor(coordinator, "nt", "Stav elektroměru NT", "cez_pnd_stav_elektromeru_nt"),
     ]
 
     async_add_entities(entities)
@@ -454,7 +653,9 @@ class CezPndLastYearSensor(_BaseCezPndSensor):
 class CezPndHistorySensor(_BaseCezPndSensor):
     _attr_name = "ČEZ PND – Historie spotřeby"
     _attr_unique_id = "cez_pnd_historie_mesicu"
-    _attr_state_class = SensorStateClass.MEASUREMENT
+    # The value is a sum over a sliding window of months, not a meter:
+    # 'measurement' is not valid for the energy device class.
+    _attr_state_class = None
 
     @property
     def native_value(self) -> float | None:
@@ -507,3 +708,31 @@ class CezPndHistorySensor(_BaseCezPndSensor):
             "history_to": history_to,
             "rows_by_year": rows_by_year,
         }
+
+
+class CezPndRegisterSensor(_BaseCezPndSensor):
+    """Meter register at the end of the last day published by PND."""
+
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(
+        self,
+        coordinator: CezPndCoordinator,
+        key: str,
+        label: str,
+        unique_id: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._key = key
+        self._attr_name = f"ČEZ PND – {label}"
+        self._attr_unique_id = unique_id
+
+    @property
+    def native_value(self) -> float | None:
+        registers = (self.coordinator.data or {}).get("registers") or {}
+        return self._round(registers.get(self._key))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        registers = (self.coordinator.data or {}).get("registers") or {}
+        return {"reading_date": registers.get("date")}

@@ -24,7 +24,11 @@
       "init": {
         "title": "Volby",
         "data": {
-          "history_months": "Počet měsíců historie"
+          "history_months": "Počet měsíců historie",
+          "statistics_backfill_days": "Hodinové statistiky: kolik dní načíst při prvním importu",
+          "price_vt": "Cena VT (za kWh, s DPH)",
+          "price_nt": "Cena NT (za kWh, s DPH)",
+          "fixed_monthly_fee": "Stálé měsíční platby (s DPH)"
         }
       }
     }

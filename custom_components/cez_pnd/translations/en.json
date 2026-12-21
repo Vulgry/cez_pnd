@@ -24,7 +24,11 @@
       "init": {
         "title": "Options",
         "data": {
-          "history_months": "History months"
+          "history_months": "History months",
+          "statistics_backfill_days": "Hourly statistics: days to import the first time",
+          "price_vt": "Price VT (per kWh, incl. VAT)",
+          "price_nt": "Price NT (per kWh, incl. VAT)",
+          "fixed_monthly_fee": "Fixed monthly fees (incl. VAT)"
         }
       }
     }
