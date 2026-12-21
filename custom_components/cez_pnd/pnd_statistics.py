@@ -9,7 +9,8 @@ Two kinds of external statistics are written (they can be added to the Energy da
   meter registers (assembly -1027). Each day is stored in the hour starting at
   local midnight of that day.
 * 'cez_pnd:cost_<meter>' - daily cost (only when prices are set in the options):
-  VT kWh x VT price + NT kWh x NT price + the daily share of a fixed monthly fee.
+  VT kWh x VT price + NT kWh x NT price + the fixed monthly fee divided by the
+  number of days of that month.
   Home Assistant cannot apply a price to external statistics itself, so the
   Energy dashboard needs this statistic as the grid source's "stat_cost".
 
@@ -19,6 +20,7 @@ every run only continues from the last imported row.
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import logging
 from typing import Any
@@ -234,12 +236,13 @@ def build_daily_cost_statistics(
     last_sum: float,
     price_vt: float,
     price_nt: float,
-    fixed_per_day: float,
+    fixed_monthly_fee: float,
 ) -> list[StatisticData]:
     """Daily cost rows (one row at local midnight) from the VT/NT registers.
 
     A day needs the reading of the day before; readings already imported are
-    only used as that baseline.
+    only used as that baseline. The fixed monthly fee is split over the days of
+    each calendar month, so every full month carries exactly that fee.
     """
     rows: list[StatisticData] = []
     running_sum = last_sum
@@ -254,7 +257,8 @@ def build_daily_cost_statistics(
         if previous is not None and not (last_start is not None and start <= last_start):
             delta_vt = max(reading["vt"] - previous["vt"], 0.0)
             delta_nt = max(reading["nt"] - previous["nt"], 0.0)
-            cost = delta_vt * price_vt + delta_nt * price_nt + fixed_per_day
+            fixed = fixed_monthly_fee / calendar.monthrange(day.year, day.month)[1]
+            cost = delta_vt * price_vt + delta_nt * price_nt + fixed
             running_sum += cost
             rows.append(
                 StatisticData(start=start, state=round(cost, 2), sum=round(running_sum, 2))

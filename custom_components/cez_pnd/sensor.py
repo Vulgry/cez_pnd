@@ -118,9 +118,9 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._option_float("price_nt")
 
     @property
-    def fixed_per_day(self) -> float:
-        """Daily share of the fixed monthly fee."""
-        return self._option_float("fixed_monthly_fee") * 12 / 365
+    def fixed_monthly_fee(self) -> float:
+        """Fixed monthly fee, split over the days of each month."""
+        return self._option_float("fixed_monthly_fee")
 
     @property
     def cost_enabled(self) -> bool:
@@ -231,7 +231,7 @@ class CezPndCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 last_sum,
                 self.price_vt,
                 self.price_nt,
-                self.fixed_per_day,
+                self.fixed_monthly_fee,
             )
             async_push_statistics(
                 self.hass,
